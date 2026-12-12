@@ -1,4 +1,4 @@
-# December 2026 Orchestrate submission
+# December 2026 Submission
 
 Use this guide for the December submission filenames and archive contents. Prepare these three files at the repository root and keep them out of version control.
 
@@ -72,7 +72,7 @@ On Windows, use `py` in place of `python3` if you use the Python launcher. Verif
 
 Choose either upload path. Both use the same prepared files.
 
-- **Manual browser upload.** Open the December challenge on HackerRank. Check its upload slots, accepted formats, and deadlines, then upload each file to its corresponding slot. You can complete the submission in the browser without connecting Orchestrate MCP.
-- **MCP-assisted upload.** Connect Orchestrate MCP in your coding assistant and select the December challenge. Check its live requirements and ask the assistant to help upload the prepared files. Review the selected files and warnings before confirming final submission.
+- **Manual browser upload.** Open the December challenge page. Check its upload slots, accepted formats, and deadlines, then upload each file to its corresponding slot. You can complete the submission in the browser without connecting MCP.
+- **MCP-assisted upload.** Connect MCP in your coding assistant and select the December challenge. Check its live requirements and ask the assistant to help upload the prepared files. Review the selected files and warnings before confirming final submission.
 
 Review the selected files and address any applicable warnings before finalizing. Follow any interview instructions shown for the challenge.

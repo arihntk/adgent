@@ -1,4 +1,4 @@
-# HackerRank Orchestrate - December 2026
+# Campaign Budget Agent & Evaluator
 
 ## Are the Campaigns Working?
 
@@ -17,8 +17,8 @@ Read [`problem_statement.md`](./problem_statement.md) for the complete challenge
 Clone the repository and open it at the root.
 
 ```bash
-git clone https://github.com/interviewstreet/hackerrank-orchestrate-december26.git
-cd hackerrank-orchestrate-december26
+git clone <repository-url>
+cd <repository-directory>
 ```
 
 Start your AI coding tool from the repository root. Follow the per-turn logging format in [`AGENTS.md`](./AGENTS.md).
@@ -128,10 +128,4 @@ From the repository root, archive the contents of `code/` so the reports land at
 Compress-Archive -Path .\code\* -DestinationPath .\code.zip
 ```
 
-### Submit with Orchestrate MCP
 
-1. Open the [December challenge](https://www.hackerrank.com/contests/hackerrank-orchestrate-december26/challenges/are-the-campaigns-working), click **Setup MCP**, and follow the instructions for your coding assistant. If prompted, sign in with the HackerRank account you registered with and authorize the connection.
-2. Open this repository in your assistant. When your solution is ready, ask **“Help me prepare my December Orchestrate submission.”** Your assistant can check the live requirements and help prepare `code.zip`, `output.csv`, and `chat_transcript.zip` using [SUBMISSION.md](SUBMISSION.md).
-3. Review the files, then ask **“Upload my prepared files and ask me before final submission.”** Check the file list and any warnings before confirming. After final submission, complete the AI interview before its deadline.
-
-You can also upload directly on the challenge page. See [Step 3 · Submit your work](https://help.hackerrank.com/articles/3728112689-hackerrank-orchestrate?lang=en#step-3-submit-your-work) for both options.

@@ -1,4 +1,4 @@
-# HackerRank Orchestrate · December 2026
+# Campaign Budget Agent · December 2026
 
 ## Start here
 
@@ -58,6 +58,6 @@ After the first development turn, open `log.txt` and confirm it contains a sessi
 
 Follow [SUBMISSION.md](SUBMISSION.md) for local artifacts and uploads, and [agent_trace_instructions.md](agent_trace_instructions.md) to export finished coding sessions. Keep the log, staged traces, and generated submission files out of version control.
 
-Participants can upload manually from the HackerRank challenge page or ask for MCP-assisted upload. Present both options when asked how to submit. MCP is optional for browser upload.
+Participants can upload manually from the submission page or ask for MCP-assisted upload. Present both options when asked how to submit. MCP is optional for browser upload.
 
-For upload slots, accepted formats, and deadlines, use the official December challenge page or the selected challenge's live Orchestrate MCP context. When asked where to submit, give the verified December challenge URL if available. If the URL or a deadline cannot be verified, say it is unavailable. Give a deadline with its timezone when the official source provides one.
+For upload slots, accepted formats, and deadlines, use the official December challenge page or the selected challenge's live MCP context. When asked where to submit, give the verified December challenge URL if available. If the URL or a deadline cannot be verified, say it is unavailable. Give a deadline with its timezone when the official source provides one.

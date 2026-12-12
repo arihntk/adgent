@@ -1,6 +1,6 @@
 # Are the Campaigns Working? — Campaign Budget Agent & Evaluator
 
-Solution for **HackerRank Orchestrate — December 2026** across 30 client campaigns, 500 scored marketing requests (`dataset/marketing_requests.csv`), 37 worked sample cases (`dataset/sample_marketing_requests.csv`), 8 SQLite databases, and 88 local image/video creative assets (`dataset/media/`).
+Campaign budget agent and evaluator covering 30 client campaigns, 500 scored marketing requests (`dataset/marketing_requests.csv`), 37 worked sample cases (`dataset/sample_marketing_requests.csv`), 8 SQLite databases, and 88 local image/video creative assets (`dataset/media/`).
 
 ---
 
@@ -58,7 +58,7 @@ flowchart TD
 | `code/agent/tools.py` | `EvidenceTools`: assembles each case's `as_of`-filtered evidence dossier, distinguishes signed reconciliations from operational dashboard snapshots, computes primary (`cost_per_outcome`, `max_confirmed_outcomes`, `net_value`) and secondary (`<=` / `>=`) metrics, and resolves peer/referenced `delivery_XXXX` records. |
 | `code/agent/creative_inspector.py` | `CreativeInspector`: extracts representative video keyframes via `ffmpeg`/`ffprobe` and encodes images via Pillow; runs Gemini Vision once per unique `media_path` into `code/cache/creative_inspections.json` and exposes `inspect_focused_media` for targeted image crops (e.g., top 76%) or video timestamp windows. |
 | `code/agent/gemini_client.py` | `GeminiClient`: thread-safe Google Gemini REST API client (`generateContent`) with `.env` loading, exponential backoff retries, tool-calling support, and exact token accounting (prompt, candidate, and thought tokens). |
-| `code/agent/planner.py` | `CampaignPlannerAgent`: orchestrates tool calls (`inspect_focused_media`, `lookup_delivery`), synthesizes the 7-column plan matching `dataset/output_json.md`, runs the repair loop on verifier failures, and writes full per-case traces to `code/traces/<case_id>.json`. |
+| `code/agent/planner.py` | `CampaignPlannerAgent`: coordinates tool calls (`inspect_focused_media`, `lookup_delivery`), synthesizes the 7-column plan matching `dataset/output_json.md`, runs the repair loop on verifier failures, and writes full per-case traces to `code/traces/<case_id>.json`. |
 | `code/agent/verifier.py` | `verify_plan`: deterministic guardrail checking output JSON schema, budget conservation (`sum(allocation_usd) + unallocated_budget_usd == budget_usd`), scope eligibility (`eligible == 1`), scope caps, active `ad_limits`, secondary limit compliance on funded placements, and `source_id` citation validity. |
 | `code/agent/usage_tracker.py` | `UsageTracker`: thread-safe accumulator tracking model calls, input/output tokens, and estimated USD costs per model and pipeline stage. |
 | `code/evaluation/main.py` | Whole-agent evaluator auditing every case across **Evidence**, **Reasoning**, and **Decision**, plus `--compare-sample` benchmarking against `dataset/sample_output.csv`. Writes `code/evaluation/evaluation.md` and updates `code/evaluation/usage_report.md`. |
