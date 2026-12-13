@@ -62,11 +62,20 @@ def prewarm_creative_cache(
     tools: EvidenceTools,
     inspector: CreativeInspector,
     *,
+    campaign_ids: Optional[set[str]] = None,
     workers: int = 4,
     refresh: bool = False,
 ) -> None:
     """Inspect each unique media asset once in parallel before running case planners."""
-    all_ads = repo.query("ads", "SELECT * FROM ads ORDER BY ad_id")
+    if campaign_ids:
+        ph = ",".join("?" for _ in sorted(campaign_ids))
+        all_ads = repo.query(
+            "ads",
+            f"SELECT * FROM ads WHERE campaign_id IN ({ph}) ORDER BY ad_id",
+            tuple(sorted(campaign_ids)),
+        )
+    else:
+        all_ads = repo.query("ads", "SELECT * FROM ads ORDER BY ad_id")
     seen_media: set[str] = set()
     unique_ads: List[Dict[str, Any]] = []
     for ad in all_ads:
@@ -107,10 +116,12 @@ def write_output_csv(output_path: Path, rows: List[Dict[str, Any]]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Campaign Planning Agent.")
+    parser.add_argument("--dataset-dir", default="dataset", help="Dataset directory containing SQLite DBs, briefs, and media.")
     parser.add_argument("--input", default="dataset/marketing_requests.csv", help="Input requests CSV path.")
     parser.add_argument("--output", default="output.csv", help="Output CSV path.")
     parser.add_argument("--traces-dir", default="code/traces", help="Directory to store per-case traces.")
     parser.add_argument("--usage-dir", default="code/evaluation", help="Directory for usage_report.md and usage_events.json.")
+    parser.add_argument("--cache-path", default=None, help="Optional path for creative inspection cache JSON.")
     parser.add_argument("--model", default=None, help="Override Gemini planner model.")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent worker threads.")
     parser.add_argument("--limit", type=int, default=None, help="Run only first N requests.")
@@ -120,21 +131,10 @@ def main() -> None:
     args = parser.parse_args()
 
     load_dotenv_if_present()
-    repo = DatasetRepository()
+    repo = DatasetRepository(dataset_dir=Path(args.dataset_dir))
     usage_tracker = UsageTracker()
     client = GeminiClient(usage_tracker=usage_tracker)
     client.ensure_api_key()
-
-    tools = EvidenceTools(repo)
-    inspector = CreativeInspector(repo, client=client)
-    planner = CampaignPlannerAgent(repo, tools, inspector, client, model=args.model)
-
-    df = repo.load_requests(Path(args.input))
-    if args.case_ids:
-        df = df[df["case_id"].isin(args.case_ids)]
-    if args.limit is not None:
-        df = df.head(args.limit)
-    requests_list = df.to_dict(orient="records")
 
     traces_dir = Path(args.traces_dir)
     if not traces_dir.is_absolute():
@@ -145,9 +145,40 @@ def main() -> None:
     usage_dir = Path(args.usage_dir)
     if not usage_dir.is_absolute():
         usage_dir = repo.repo_root / usage_dir
+    if args.cache_path:
+        cache_path = Path(args.cache_path)
+        if not cache_path.is_absolute():
+            cache_path = repo.repo_root / cache_path
+    elif Path(args.dataset_dir) != Path("dataset"):
+        cache_path = usage_dir / "creative_inspections_cache.json"
+    else:
+        cache_path = None
+
+    tools = EvidenceTools(repo)
+    inspector = CreativeInspector(repo, client=client, cache_path=cache_path)
+    planner = CampaignPlannerAgent(repo, tools, inspector, client, model=args.model)
+
+    df = repo.load_requests(Path(args.input))
+    if args.case_ids:
+        df = df[df["case_id"].isin(args.case_ids)]
+    if args.limit is not None:
+        df = df.head(args.limit)
+    requests_list = df.to_dict(orient="records")
 
     # Pre-warm multimodal creative cache once per unique asset
-    prewarm_creative_cache(repo, tools, inspector, workers=min(4, args.workers), refresh=args.refresh_creatives)
+    target_campaigns = (
+        {str(r["campaign_id"]) for r in requests_list}
+        if (args.case_ids or args.limit is not None)
+        else None
+    )
+    prewarm_creative_cache(
+        repo,
+        tools,
+        inspector,
+        campaign_ids=target_campaigns,
+        workers=min(4, args.workers),
+        refresh=args.refresh_creatives,
+    )
 
     results_by_case: Dict[str, Dict[str, Any]] = {}
     pending_rows: List[Dict[str, Any]] = []
