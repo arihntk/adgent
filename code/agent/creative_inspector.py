@@ -16,24 +16,24 @@ from .db import DatasetRepository
 from .gemini_client import GeminiClient
 
 
-CREATIVE_SYSTEM_PROMPT = """You are a senior marketing creative analyst inspecting visual ad assets (images or timestamped video frames).
+CREATIVE_SYSTEM_PROMPT = """You are a senior marketing creative analyst inspecting visual ad assets (single images, multi-card carousels, or timestamped video frames).
 Return ONLY valid JSON with these exact keys:
 {
-  "media_type": "image" | "video",
-  "summary": "Concise 2-3 sentence factual summary of what is shown visually.",
-  "opening_scene": "What appears in the opening frame/second (or main visual for images), including exact visible text/captions.",
+  "media_type": "image" | "carousel" | "video",
+  "summary": "Concise 2-3 sentence factual summary of what is shown visually across the image/cards/video.",
+  "opening_scene": "What appears in the opening frame/second (or main visual / Card 1 for images/carousels), including exact visible text/captions.",
   "visible_text_overlays": [
-    {"text": "Exact legible text", "position": "top | upper-middle | center | lower-middle | bottom | timestamp"}
+    {"text": "Exact legible text", "position": "top | upper-middle | center | lower-middle | bottom | card N | timestamp", "language": "English | Marathi | Hindi | Spanish | Telugu | etc."}
   ],
-  "product_and_setting": "Exact product model/variant/color/count shown, storefront/location details, and background setting.",
-  "key_visual_cues": ["Specific visual cues, UI screens, QR codes, badges, or differences that could affect placement eligibility or A/B hypotheses."],
+  "product_and_setting": "Exact product model/variant/colorway/flavor/count of items or cups shown (and per-card breakdown for carousels), storefront/location details, and background setting.",
+  "key_visual_cues": ["Specific visual cues, UI screens, QR codes, badges, card sequence, or differences that could affect placement eligibility or A/B hypotheses."],
   "timeline_scenes": [
-    {"timestamp_range": "00:00-00:01", "description": "What is shown and any visible text"}
+    {"timestamp_range": "00:00-00:01 or Card 1", "description": "What is shown and any visible text"}
   ],
-  "potential_compliance_or_mismatch_notes": ["Any location/address shown, model number, crop sensitivity (e.g., text/signage in bottom 25% vs top 75%), or sound-off clarity notes."]
+  "potential_compliance_or_mismatch_notes": ["Any city/store address shown, model/SKU/colorway, whether bottom text lies in the bottom 25% (outside a top-75%/76% crop), carousel card count/order notes, or sound-off clarity notes."]
 }
-Be strictly factual. Do not guess illegible text; quote exact legible text verbatim and note its vertical position (top/middle/bottom) for images or timestamp for videos.
-For images, keep timeline_scenes as []."""
+Be strictly factual. Do not guess illegible text; quote exact legible text verbatim and note its vertical position (top/middle/bottom and whether near bottom edge) for images, card number for carousels, or timestamp for videos.
+For single images, keep timeline_scenes as []. For carousels, list each Card 1..N in timeline_scenes."""
 
 
 def _probe_video_duration_sec(video_path: Path) -> Optional[float]:
@@ -72,12 +72,14 @@ def _extract_video_frames(
     span = max(0.5, win_end - win_start)
 
     if span <= max_frames:
-        count = max(1, int(round(span)))
+        count = max(2 if span >= 1.5 else 1, min(max_frames, int(round(span))))
         step = span / count
-        timestamps = [round(win_start + (i + 0.35) * step, 2) for i in range(count)]
+        timestamps = [round(win_start + (i + 0.25) * step, 2) for i in range(count)]
     else:
         step = span / max_frames
-        timestamps = [round(win_start + (i + 0.25) * step, 2) for i in range(max_frames)]
+        timestamps = [round(win_start + (i + 0.2) * step, 2) for i in range(max_frames)]
+    if start_sec == 0.0 and timestamps and timestamps[0] > 0.3:
+        timestamps[0] = 0.15
     timestamps = [min(max(0.0, t), max(0.0, duration - 0.05)) for t in timestamps]
 
     frames: List[Dict[str, Any]] = []
@@ -153,7 +155,9 @@ class CreativeInspector:
 
     def _save_cache(self) -> None:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self.cache_path.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+        tmp_path = self.cache_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.cache_path)
 
     def inspect_ad(
         self,
@@ -164,8 +168,8 @@ class CreativeInspector:
     ) -> Dict[str, Any]:
         ad_id = ad_row["ad_id"]
         media_rel = ad_row.get("media_path")
-        media_file = self.repo.resolve_media_path(media_rel)
-        if media_file is None:
+        media_files = self.repo.resolve_media_paths(media_rel)
+        if not media_files:
             return {
                 "ad_id": ad_id,
                 "media_path": media_rel,
@@ -188,7 +192,6 @@ class CreativeInspector:
         if self.client is None:
             raise RuntimeError(f"GeminiClient is required to inspect uncached media {media_rel}")
 
-        ext = media_file.suffix.lower()
         parts: List[Dict[str, Any]] = [
             {
                 "text": (
@@ -200,34 +203,51 @@ class CreativeInspector:
         ]
 
         duration_sec: Optional[float] = None
-        if ext in (".jpg", ".jpeg", ".png", ".webp"):
-            img_bytes = _encode_image_bytes(media_file)
+        if len(media_files) > 1:
             parts.append(
                 {
                     "text": (
-                        "Full ad image (note exact visible text, addresses, store names, "
-                        "product models/colors/counts, and their vertical position top/middle/bottom):"
+                        f"Multi-card carousel with {len(media_files)} image cards. "
+                        "Inspect EVERY card in order, noting exact visible text, product/colorway/flavor/cup count, and hand/cutout/background details per card:"
                     )
                 }
             )
-            parts.append(self.client.image_part(img_bytes, "image/jpeg"))
-        elif ext in (".mp4", ".mov", ".webm"):
-            duration_sec = _probe_video_duration_sec(media_file)
-            frames = _extract_video_frames(media_file, max_frames=8)
-            parts.append(
-                {
-                    "text": (
-                        f"Video duration: {duration_sec:.2f}s. Sampled frames with timestamps:"
-                        if duration_sec
-                        else "Sampled video frames:"
-                    )
-                }
-            )
-            for fr in frames:
-                parts.append({"text": f"Frame at {fr['timestamp_label']}:"})
-                parts.append(self.client.image_part(fr["bytes"], "image/jpeg"))
+            for idx, mf in enumerate(media_files, start=1):
+                img_bytes = _encode_image_bytes(mf, max_dim=768)
+                parts.append({"text": f"Card {idx} ({mf.name}):"})
+                parts.append(self.client.image_part(img_bytes, "image/jpeg"))
         else:
-            raise ValueError(f"Unsupported media extension for {media_file}")
+            media_file = media_files[0]
+            ext = media_file.suffix.lower()
+            if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                img_bytes = _encode_image_bytes(media_file)
+                parts.append(
+                    {
+                        "text": (
+                            "Full ad image (note exact visible text, addresses, store names, "
+                            "product models/colors/counts, and their vertical position top/middle/bottom):"
+                        )
+                    }
+                )
+                parts.append(self.client.image_part(img_bytes, "image/jpeg"))
+            elif ext in (".mp4", ".mov", ".webm"):
+                duration_sec = _probe_video_duration_sec(media_file)
+                n_frames = 12 if (duration_sec and duration_sec > 10.0) else 8
+                frames = _extract_video_frames(media_file, max_frames=n_frames)
+                parts.append(
+                    {
+                        "text": (
+                            f"Video duration: {duration_sec:.2f}s. Sampled frames with timestamps:"
+                            if duration_sec
+                            else "Sampled video frames:"
+                        )
+                    }
+                )
+                for fr in frames:
+                    parts.append({"text": f"Frame at {fr['timestamp_label']}:"})
+                    parts.append(self.client.image_part(fr["bytes"], "image/jpeg"))
+            else:
+                raise ValueError(f"Unsupported media extension for {media_file}")
 
         resp = self.client.generate_content(
             model=self.model,
@@ -239,10 +259,16 @@ class CreativeInspector:
             purpose="creative_inspection",
             case_id=case_id,
         )
-        raw_text = self.client.extract_text(resp)
+        raw_text = self.client.extract_text(resp).strip()
+        if raw_text.startswith("```"):
+            import re as _re
+            raw_text = _re.sub(r"^```(?:json)?\s*", "", raw_text)
+            raw_text = _re.sub(r"\s*```$", "", raw_text)
+        parse_ok = True
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError:
+            parse_ok = False
             parsed = {"summary": raw_text, "parse_error": True}
 
         media_record = {
@@ -250,9 +276,10 @@ class CreativeInspector:
             "duration_sec": round(duration_sec, 2) if duration_sec else None,
             **parsed,
         }
-        with self._lock:
-            self._cache[media_rel] = media_record
-            self._save_cache()
+        if parse_ok:
+            with self._lock:
+                self._cache[media_rel] = media_record
+                self._save_cache()
         return {"ad_id": ad_id, **media_record}
 
     def inspect_focused_media(
@@ -263,17 +290,17 @@ class CreativeInspector:
         top_pct: float = 100.0,
         start_sec: float = 0.0,
         end_sec: Optional[float] = None,
+        card_index: Optional[int] = None,
         case_id: str = "focused_inspect",
     ) -> Dict[str, Any]:
-        """On-demand tool for inspecting a cropped image (e.g. top 76%) or specific video window."""
+        """On-demand tool for inspecting a cropped image (e.g. top 76%), carousel card(s), or specific video window."""
         media_rel = ad_row.get("media_path")
-        media_file = self.repo.resolve_media_path(media_rel)
-        if media_file is None:
+        media_files = self.repo.resolve_media_paths(media_rel)
+        if not media_files:
             return {"ad_id": ad_row["ad_id"], "note": "Text-only ad; no visual asset."}
         if self.client is None:
             raise RuntimeError("GeminiClient is required for focused media inspection.")
 
-        ext = media_file.suffix.lower()
         parts: List[Dict[str, Any]] = [
             {
                 "text": (
@@ -283,16 +310,29 @@ class CreativeInspector:
                 )
             }
         ]
-        if ext in (".jpg", ".jpeg", ".png", ".webp"):
-            img_bytes = _encode_image_bytes(media_file, top_pct=top_pct)
-            parts.append({"text": f"Image (top {top_pct}% of original height):"})
-            parts.append(self.client.image_part(img_bytes, "image/jpeg"))
-        elif ext in (".mp4", ".mov", ".webm"):
-            frames = _extract_video_frames(media_file, start_sec=start_sec, end_sec=end_sec, max_frames=8)
-            parts.append({"text": f"Video frames from {start_sec:.2f}s to {end_sec or 'end'}:"})
-            for fr in frames:
-                parts.append({"text": f"Frame at {fr['timestamp_label']}:"})
-                parts.append(self.client.image_part(fr["bytes"], "image/jpeg"))
+        if len(media_files) > 1:
+            selected = (
+                [(card_index, media_files[card_index - 1])]
+                if (card_index is not None and 1 <= card_index <= len(media_files))
+                else list(enumerate(media_files, start=1))
+            )
+            for idx, mf in selected:
+                img_bytes = _encode_image_bytes(mf, max_dim=768, top_pct=top_pct)
+                parts.append({"text": f"Carousel Card {idx}/{len(media_files)} ({mf.name}, top {top_pct}%):"})
+                parts.append(self.client.image_part(img_bytes, "image/jpeg"))
+        else:
+            media_file = media_files[0]
+            ext = media_file.suffix.lower()
+            if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                img_bytes = _encode_image_bytes(media_file, top_pct=top_pct)
+                parts.append({"text": f"Image (top {top_pct}% of original height):"})
+                parts.append(self.client.image_part(img_bytes, "image/jpeg"))
+            elif ext in (".mp4", ".mov", ".webm"):
+                frames = _extract_video_frames(media_file, start_sec=start_sec, end_sec=end_sec, max_frames=10)
+                parts.append({"text": f"Video frames from {start_sec:.2f}s to {end_sec or 'end'}:"})
+                for fr in frames:
+                    parts.append({"text": f"Frame at {fr['timestamp_label']}:"})
+                    parts.append(self.client.image_part(fr["bytes"], "image/jpeg"))
 
         resp = self.client.generate_content(
             model=self.model,
