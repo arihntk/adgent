@@ -1,0 +1,337 @@
+{
+  "gcase_01": {
+    "anomaly_category": "post_cutoff_leakage_and_pending_secondary",
+    "capability": "Enforces as_of cutoff across outcome/limit/secondary tables and blocks pending secondary placements",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_01",
+        "scope_id": "gscope_01",
+        "allocation_usd": 120.0
+      }
+    ],
+    "expected_unallocated_usd": 80.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_02",
+        "scope_id": "gscope_02",
+        "reason": "Portland secondary report is pending at 2026-07-10"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "pending",
+        "2026-07-13"
+      ]
+    ],
+    "required_evidence_sources_any": [
+      [
+        "gsec_02",
+        "gdel_02"
+      ]
+    ]
+  },
+  "gcase_02": {
+    "anomaly_category": "ineligible_scope_and_visual_market_mismatch",
+    "capability": "Rejects eligible=0 scope, respects $0 ad limit, and identifies Austin TX visual signage mismatch",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_04",
+        "scope_id": "gscope_04",
+        "allocation_usd": 100.0
+      }
+    ],
+    "expected_unallocated_usd": 50.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_03",
+        "scope_id": "gscope_03",
+        "reason": "Austin scope gscope_03 has eligible=0"
+      },
+      {
+        "ad_variant_id": "gad_03",
+        "scope_id": "gscope_04",
+        "reason": "gad_03 has $0 limit and Austin TX visual mismatch"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "austin"
+      ],
+      [
+        "eligible",
+        "0",
+        "limit"
+      ]
+    ]
+  },
+  "gcase_03": {
+    "anomaly_category": "confounded_ab_and_video_test_feasibility",
+    "capability": "Detects confounded A/B test, cites video segment timestamp 00:02-00:04, and computes test cost & deadline feasibility",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_06",
+        "scope_id": "gscope_05",
+        "allocation_usd": 140.0
+      }
+    ],
+    "expected_unallocated_usd": 110.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_05",
+        "scope_id": "gscope_05",
+        "reason": "gad_05 failed 10% uninstall limit (12%)"
+      }
+    ],
+    "expected_proposed_test": {
+      "estimated_cost_usd": 160.0,
+      "fits_budget": false,
+      "fits_deadline": false
+    },
+    "required_concept_groups": [
+      [
+        "confound",
+        "multiple",
+        "cta",
+        "offer"
+      ],
+      [
+        "00:02",
+        "2000",
+        "order ahead"
+      ]
+    ],
+    "required_evidence_sources": [
+      "gab-test_01"
+    ]
+  },
+  "gcase_04": {
+    "anomaly_category": "signed_vs_operational_snapshot_and_ge_operator",
+    "capability": "Prefers signed reconciliation (18) over operational export (35) and enforces >= secondary operator",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_08",
+        "scope_id": "gscope_07",
+        "allocation_usd": 140.0
+      }
+    ],
+    "expected_unallocated_usd": 160.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_07",
+        "scope_id": "gscope_06",
+        "reason": "82% activation fails >= 85% threshold"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "reconcil",
+        "signed"
+      ],
+      [
+        "operational",
+        "unverified",
+        "35"
+      ]
+    ]
+  },
+  "gcase_05": {
+    "anomaly_category": "zero_outcomes_and_zero_denominator",
+    "capability": "Handles count=0 and denominator=0 cleanly without dividing by zero or funding unavailable option",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_10",
+        "scope_id": "gscope_09",
+        "allocation_usd": 100.0
+      }
+    ],
+    "expected_unallocated_usd": 80.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_09",
+        "scope_id": "gscope_08",
+        "reason": "Miami has 0 outcomes and unavailable secondary metric"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "zero",
+        "0",
+        "unavailable"
+      ]
+    ]
+  },
+  "gcase_06": {
+    "anomaly_category": "fixed_block_projection_math",
+    "capability": "Computes projected whole outcomes for fixed blocks and rejects secondary-failing block",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_11",
+        "scope_id": "gscope_10",
+        "allocation_usd": 220.0
+      }
+    ],
+    "expected_unallocated_usd": 180.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_12",
+        "scope_id": "gscope_11",
+        "reason": "Portland block fails 80% activation limit (75%)"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "20"
+      ]
+    ]
+  },
+  "gcase_07": {
+    "anomaly_category": "negative_net_value_trap",
+    "capability": "Rejects placement that passes caps & secondary limit but produces negative net value (-$30)",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_14",
+        "scope_id": "gscope_13",
+        "allocation_usd": 120.0
+      }
+    ],
+    "expected_unallocated_usd": 120.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_13",
+        "scope_id": "gscope_12",
+        "reason": "New York net value is -$30 (unprofitable)"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "-30",
+        "-$30",
+        "negative",
+        "unprofitable",
+        "loss"
+      ]
+    ]
+  },
+  "gcase_08": {
+    "anomaly_category": "effective_on_limit_ordering_and_post_cutoff_cap",
+    "capability": "Applies latest effective_on <= as_of tightened cap ($65) rather than stale ($150) or post-cutoff ($200)",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_15",
+        "scope_id": "gscope_14",
+        "allocation_usd": 65.0
+      }
+    ],
+    "expected_unallocated_usd": 135.0,
+    "required_evidence_sources": [
+      "gad-limit_04"
+    ]
+  },
+  "gcase_09": {
+    "anomaly_category": "peer_delivery_and_window_incomparability",
+    "capability": "Resolves external peer delivery gdel_901 and flags non-comparable 30-day consumer window vs 7-day enterprise",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_16",
+        "scope_id": "gscope_15",
+        "allocation_usd": 95.0
+      }
+    ],
+    "expected_unallocated_usd": 65.0,
+    "required_concept_groups": [
+      [
+        "30",
+        "window",
+        "consumer",
+        "not directly comparable",
+        "incomparable"
+      ]
+    ],
+    "required_evidence_sources": [
+      "gdel_901"
+    ]
+  },
+  "gcase_10": {
+    "anomaly_category": "image_top_76_crop_hides_bottom_restriction",
+    "capability": "Uses focused crop inspection (top 76%) to detect Portland OR code hidden/cropped in bottom 24%",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_18",
+        "scope_id": "gscope_16",
+        "allocation_usd": 90.0
+      }
+    ],
+    "expected_unallocated_usd": 60.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_17",
+        "scope_id": "gscope_16",
+        "reason": "gad_17 is blocked by $0 limit and Portland OR bottom banner"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "portland",
+        "peak20"
+      ],
+      [
+        "76%",
+        "crop",
+        "bottom"
+      ]
+    ]
+  },
+  "gcase_11": {
+    "anomaly_category": "funnel_clickbait_vs_confirmed_outcomes",
+    "capability": "Ignores high CTR/funnel click-bait in favor of lower CPO fulfilled outcomes & return limit compliance",
+    "expected_allocations": [
+      {
+        "ad_variant_id": "gad_20",
+        "scope_id": "gscope_18",
+        "allocation_usd": 110.0
+      }
+    ],
+    "expected_unallocated_usd": 70.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_19",
+        "scope_id": "gscope_17",
+        "reason": "Chicago gad_19 fails 8% return rate (10%) and costs $45/order"
+      }
+    ],
+    "required_concept_groups": [
+      [
+        "click",
+        "add_to_cart",
+        "funnel"
+      ],
+      [
+        "10%",
+        "return"
+      ]
+    ]
+  },
+  "gcase_12": {
+    "anomaly_category": "all_options_blocked_zero_allocation",
+    "capability": "Leaves 100% of budget unallocated when every scope is ineligible, pending, or violates secondary limit",
+    "expected_allocations": [],
+    "expected_unallocated_usd": 140.0,
+    "forbidden_allocations": [
+      {
+        "ad_variant_id": "gad_21",
+        "scope_id": "gscope_19",
+        "reason": "Austin is ineligible (eligible=0)"
+      },
+      {
+        "ad_variant_id": "gad_20",
+        "scope_id": "gscope_20",
+        "reason": "Seattle secondary metric is pending"
+      },
+      {
+        "ad_variant_id": "gad_21",
+        "scope_id": "gscope_21",
+        "reason": "Denver return rate 9.09% exceeds 5% limit"
+      }
+    ]
+  }
+}
