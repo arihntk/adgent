@@ -17,20 +17,20 @@ from .usage_tracker import UsageTracker
 
 
 def load_dotenv_if_present(repo_root: Optional[Path] = None) -> None:
-    """Load key=value pairs from .env at repo root without overriding existing env vars."""
+    """Load key=value pairs from .env at repo root or code/.env without overriding existing env vars."""
     root = repo_root or get_repo_root()
-    env_path = root / ".env"
-    if not env_path.is_file():
-        return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    for env_path in (root / ".env", root / "code" / ".env"):
+        if not env_path.is_file():
             continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip().strip('"').strip("'")
-        if k and k not in os.environ:
-            os.environ[k] = v
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
 
 
 class GeminiClient:
@@ -82,7 +82,8 @@ class GeminiClient:
         case_id: str = "global",
     ) -> Dict[str, Any]:
         key = self.ensure_api_key()
-        url = f"{self.BASE_URL}/{model}:generateContent?key={key}"
+        url = f"{self.BASE_URL}/{model}:generateContent"
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
 
         payload: Dict[str, Any] = {
             "contents": contents,
@@ -101,8 +102,13 @@ class GeminiClient:
         last_err: Optional[Exception] = None
         for attempt in range(self.max_retries):
             try:
-                resp = self._session.post(url, json=payload, timeout=self.timeout_sec)
-                if resp.status_code in (429, 500, 502, 503, 504):
+                resp = self._session.post(url, headers=headers, json=payload, timeout=self.timeout_sec)
+                if resp.status_code == 429:
+                    wait = min(45.0, (2.5**attempt) * 3.0 + random.uniform(1.0, 4.0))
+                    time.sleep(wait)
+                    last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:400]}")
+                    continue
+                if resp.status_code in (500, 502, 503, 504):
                     wait = min(30.0, (2.0**attempt) + random.uniform(0.1, 0.8))
                     time.sleep(wait)
                     last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:400]}")
