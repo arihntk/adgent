@@ -12,3 +12,4 @@ chat_transcript.zip
 output.csv
 submission-stage/
 .DS_Store
+code/evaluation/golden_runs/
