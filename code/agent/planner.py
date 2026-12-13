@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -78,17 +79,20 @@ OUTPUT JSON SCHEMA:
 }
 
 CRITICAL RULES:
-1. CUTOFF (as_of): Use ONLY reports/limits/deliveries visible at or before `as_of`. Never fund an option whose required secondary metric is `pending` or `unavailable` at `as_of`, unless the request specifies fixed projected booking options.
-2. SNAPSHOTS: When multiple outcome snapshots exist by `as_of`, prefer signed reconciliations/reviews over operational dashboard exports unless told otherwise. Explain funnel vs outcome discrepancies if asked.
-3. ELIGIBILITY & CAPS: Fund only `eligible=1` scopes. Respect `scope.max_spend_usd`, active `ad_limits.max_spend_usd`, shared caps, and `budget_usd`. `sum(allocation_usd) + unallocated_budget_usd` MUST equal `budget_usd`. Note: `unallocated_budget_usd` counts rollout allocations only (do NOT subtract proposed future test costs).
-4. OBJECTIVES:
-   - `cost_per_outcome`: minimize spend per qualifying outcome while satisfying all secondary limits (including any extra audited rates or minimum confirmed outcome thresholds in the question).
-   - `max_confirmed_outcomes`: maximize qualifying outcomes (or projected whole outcomes `floor(block_price / hist_spend * hist_outcomes)` for fixed-block bookings) within limits.
+1. CUTOFF (as_of) & STATUSES: Use ONLY reports/limits/deliveries visible at or before `as_of`. Never fund an option whose `primary.status` is `pending` or `unavailable` (including 0 qualifying outcomes), nor an option whose required `requested_secondary.status` is `pending` or `unavailable` at `as_of`, UNLESS:
+   - the request specifies fixed projected booking options/blocks (with settled historical secondary rate), OR
+   - the request explicitly evaluates an uncertainty-bound cohort (e.g., adjudicated + unresolved items) and the worst-case rate `(observed + unresolved) / denominator` meets the limit!
+2. SNAPSHOTS: For outcomes, prefer signed reconciliations/reviews over operational dashboard exports or placeholders. For secondary metrics, use the latest published snapshot at `reported_on <= as_of` (if a newer re-audit is `pending`, treat the metric as `pending`). Explain funnel vs outcome discrepancies when asked.
+3. ELIGIBILITY, CAPS, & BLOCKS: Fund only `eligible=1` scopes and `ad_source="campaign"` ads (NEVER `peer` ads). Respect `scope.max_spend_usd`, active `ad_limits` (`effective_on <= as_of`; do NOT enforce `ad_limits_not_yet_effective`), indivisible block prices (book full block price or 0, at most one when stated), and `budget_usd`. `sum(allocation_usd) + unallocated_budget_usd` MUST equal `budget_usd`. `unallocated_budget_usd` counts rollout allocations only (do NOT subtract proposed future test costs).
+4. OBJECTIVES & METRIC STATUS:
+   - `cost_per_outcome`: minimize spend per qualifying outcome while satisfying all secondary limits (including any extra audited rates in `all_secondary_metrics`, e.g. zero live-mode misroutes, or minimum thresholds in the question). There is NO maximum CPO ceiling unless explicitly stated in the request/brief: NEVER leave an eligible, secondary-compliant, creative-compliant placement unfunded merely because its cost per outcome is higher than a secondary-failing variant or seems expensive. Always allocate budget to the best eligible, compliant placement(s) up to `scope.max_spend_usd`, active `ad_limits`, and `budget_usd`; only leave budget unallocated when remaining eligible placements are blocked by `eligible=0`, `ad_limit=0`, `pending`/`unavailable` status, secondary/extra-metric limit failure, creative/crop/language/SKU/slot mismatch, or indivisible block constraints.
+   - `max_confirmed_outcomes`: maximize qualifying outcomes (or projected whole outcomes `floor(block_price * hist_outcomes / hist_spend)` for fixed-block bookings) within limits, allocating to eligible compliant placements up to caps and budget.
    - `net_value`: maximize `qualifying_outcomes * (unit_value - incentive_cost) - spend_usd` (or `floor(block_price * hist_outcomes / hist_spend) * (signed_contrib - incentive) - block_price` for fixed-budget reservations; leave unallocated if net value <= 0).
-5. CREATIVES & TOOLS: Check `creative_inspection` for every ad. If the question mentions a specific crop (e.g. top 76%), video playback window, or visual detail you need to verify directly in pixels/frames, call `inspect_focused_media` before producing your JSON! Cite specific timestamps, image details, or copy lines in `creative_recommendations_json` and `evidence_refs_json`.
-6. A/B COMPARISONS:
-   - Report completed `ab_tests` as `status: "analyzed"`. State whether the comparison isolated one element or confounded multiple changes, report both arms' primary & secondary numbers, and state whether it passes the secondary limit.
-   - When the request asks for a future test or creative comparison, add a `status: "proposed"` entry (`comparison_id: null`). If test pricing/capacity/deadlines are given in the question or `ad_limits`, include `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, and `fits_deadline` (when a result date is specified, accounting for delivery days + reporting delay!).
+   - In `decision_metrics_json`, report `"status": "projected"` for forecasted fixed-block/reservation values (NEVER `"confirmed"` for forecasts!) and `"status": "unavailable"` with `value: null` when outcomes=0 under `cost_per_outcome`.
+5. CREATIVES, CROPS, CAROUSELS, VIDEO & LANGUAGE: Check `creative_inspection` for every ad (including multi-card carousels). Whenever the question specifies an image crop (e.g. top 76%), a video playback window, a specific carousel card, or fine visual details (addresses, SKU/colorway, cup count, hand-held cutouts, text in artwork) to verify, ALWAYS call `inspect_focused_media` before producing your JSON! Also check `ad_copy` language against `scope.language` / `scope.audience` and any creative/copy/production rules in the question or `ad_limits`. If an ad violates a creative/SKU/crop/language/production requirement (e.g., wrong store address when crop is disallowed, wrong colorway/cup count, wrong language), DO NOT fund it—leave budget unallocated if no compliant ad exists. Cite specific timestamps, image details, or copy lines in `creative_recommendations_json` and `evidence_refs_json`.
+6. A/B COMPARISONS & PROPOSED TESTS:
+   - Report all completed `ab_tests` as `status: "analyzed"`. Use `arm_summaries` and per-delivery `scope_eligible`/`scope_audience` to check whether multi-delivery arms share an eligible comparable scope (do NOT pool an ineligible/open-prospecting delivery into an eligible arm). State whether the test isolated one element or confounded multiple changes, report both arms' primary & secondary numbers, and state whether they pass the secondary limit.
+   - When the request asks for a future test or creative comparison, add a `status: "proposed"` entry (`comparison_id: null`). ALWAYS call `compute_test_feasibility_and_math` to calculate exact `estimated_cost_usd`, `fits_budget`, `fits_deadline`, block projections, or stress-test rates! Whenever test prices are given or `estimated_cost_usd` is included, you MUST include ALL THREE fields in the proposed comparison object: `estimated_cost_usd`, `available_for_test_usd` (MUST equal `unallocated_budget_usd`), and `fits_budget` (`unallocated_budget_usd >= estimated_cost_usd`). For deadline checks: `delivery_days = ceil(needed_per_arm / daily_rate_per_arm)` (if rate is given), `result_date = start_date + delivery_days + reporting_window_days` (start_date is day zero), and `fits_deadline = (result_date <= result_deadline)`. When `fits_deadline` is computed, include `start_date`, `delivery_days`, `reporting_window_days`, `result_deadline`, and `fits_deadline` in the proposed comparison object.
 7. CITATIONS: Every `source_id` in `evidence_refs_json` and `creative_recommendations_json` MUST be an exact ID from the dossier (`case_XX`, `campaign_XX`, `scope_XX`, `ad_XX`, `ad-limit_XX`, `delivery_XX`, `outcome-report_XX`, `secondary-report_XX`, `ab-test_XX`, `video-segment_XX`).
 8. FORMAT: Output ONLY raw JSON (no markdown fences, no commentary outside JSON). Use `[]` for empty arrays and `null` for unknown/pending numbers, `0` for measured zeros."""
 
@@ -113,6 +117,7 @@ TOOL_DECLARATIONS = [
                         },
                         "start_sec": {"type": "NUMBER", "description": "For videos: window start in seconds."},
                         "end_sec": {"type": "NUMBER", "description": "For videos: window end in seconds."},
+                        "card_index": {"type": "INTEGER", "description": "For carousels: optional 1-based card number to zoom in on."},
                     },
                     "required": ["ad_id", "question"],
                 },
@@ -126,6 +131,37 @@ TOOL_DECLARATIONS = [
                         "delivery_id": {"type": "STRING", "description": "Delivery ID, e.g. delivery_1977"}
                     },
                     "required": ["delivery_id"],
+                },
+            },
+            {
+                "name": "compute_test_feasibility_and_math",
+                "description": (
+                    "Exact Python calculator for A/B test cost & calendar deadline feasibility, fixed-block "
+                    "outcome/net-value projections, and cohort stress-test / worst-case rates."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "arm_cost_usd": {"type": "NUMBER", "description": "Media cost per arm in USD."},
+                        "num_arms": {"type": "INTEGER", "description": "Number of test arms (default 2)."},
+                        "setup_fee_usd": {"type": "NUMBER", "description": "One-time setup fee in USD (default 0)."},
+                        "available_for_test_usd": {"type": "NUMBER", "description": "Unallocated rollout budget left for test."},
+                        "start_date": {"type": "STRING", "description": "Test start date YYYY-MM-DD (day zero)."},
+                        "delivery_days": {"type": "INTEGER", "description": "Full delivery days (if given directly)."},
+                        "needed_per_arm": {"type": "INTEGER", "description": "Required recipients/users per arm."},
+                        "available_per_arm": {"type": "INTEGER", "description": "Total available recipients/users per arm."},
+                        "daily_rate_per_arm": {"type": "INTEGER", "description": "Max users assigned per arm per day."},
+                        "reporting_window_days": {"type": "INTEGER", "description": "Post-delivery review/reporting days."},
+                        "result_deadline": {"type": "STRING", "description": "Required result deadline YYYY-MM-DD."},
+                        "block_price_usd": {"type": "NUMBER", "description": "Fixed block / reservation price in USD."},
+                        "hist_spend_usd": {"type": "NUMBER", "description": "Historical delivery spend in USD."},
+                        "hist_outcomes": {"type": "NUMBER", "description": "Historical qualifying outcomes."},
+                        "unit_value_usd": {"type": "NUMBER", "description": "Signed contribution/value per outcome in USD."},
+                        "incentive_cost_usd": {"type": "NUMBER", "description": "Per-outcome incentive cost in USD (default 0)."},
+                        "cohort_numerator": {"type": "NUMBER", "description": "Observed secondary numerator."},
+                        "cohort_denominator": {"type": "NUMBER", "description": "Observed secondary denominator."},
+                        "extra_events": {"type": "NUMBER", "description": "Additional events or unresolved items to add (default 0)."},
+                    },
                 },
             },
         ]
@@ -193,6 +229,8 @@ def _compact_dossier_for_prompt(
         "ads": ads_compact,
         "ad_limits_visible": dossier["ad_limits_visible"],
         "delivery_summaries": dossier["delivery_summaries"],
+        "pair_summaries": dossier.get("pair_summaries", []),
+        "uncertainty_cohort_bounds": dossier.get("uncertainty_cohort_bounds"),
         "ab_tests": dossier["ab_tests"],
         "referenced_and_peer_deliveries": ref_compact,
         "post_cutoff_hidden_counts": dossier["post_cutoff_counts"],
@@ -209,8 +247,8 @@ class CampaignPlannerAgent:
         inspector: CreativeInspector,
         client: GeminiClient,
         model: Optional[str] = None,
-        max_tool_rounds: int = 3,
-        max_repairs: int = 2,
+        max_tool_rounds: int = 4,
+        max_repairs: int = 3,
     ) -> None:
         self.repo = repo
         self.tools = tools
@@ -242,6 +280,7 @@ class CampaignPlannerAgent:
                 top_pct=float(args.get("top_pct", 100.0)),
                 start_sec=float(args.get("start_sec", 0.0)),
                 end_sec=float(args["end_sec"]) if args.get("end_sec") is not None else None,
+                card_index=int(args["card_index"]) if args.get("card_index") is not None else None,
                 case_id=case_id,
             )
         if name == "lookup_delivery":
@@ -250,6 +289,60 @@ class CampaignPlannerAgent:
             if res.get("found") and res.get("ad"):
                 res["creative_inspection"] = self.inspector.inspect_ad(res["ad"], case_id=case_id)
             return res
+        if name == "compute_test_feasibility_and_math":
+            out: Dict[str, Any] = {}
+            if args.get("arm_cost_usd") is not None:
+                arm_c = float(args["arm_cost_usd"])
+                n_arms = int(args.get("num_arms") or 2)
+                fee = float(args.get("setup_fee_usd") or 0.0)
+                est = round(arm_c * n_arms + fee, 2)
+                out["estimated_cost_usd"] = est
+                if args.get("available_for_test_usd") is not None:
+                    avail = float(args["available_for_test_usd"])
+                    out["available_for_test_usd"] = avail
+                    out["fits_budget"] = avail >= est - 1e-6
+                    out["budget_margin_usd"] = round(avail - est, 2)
+
+            del_days = args.get("delivery_days")
+            if del_days is None and args.get("needed_per_arm") is not None and args.get("daily_rate_per_arm"):
+                del_days = math.ceil(float(args["needed_per_arm"]) / float(args["daily_rate_per_arm"]))
+                out["computed_delivery_days"] = del_days
+            if args.get("needed_per_arm") is not None and args.get("available_per_arm") is not None:
+                out["fits_capacity"] = int(args["available_per_arm"]) >= int(args["needed_per_arm"])
+
+            if args.get("start_date") and del_days is not None and args.get("reporting_window_days") is not None:
+                try:
+                    s_dt = date.fromisoformat(str(args["start_date"]))
+                    rep_days = int(args["reporting_window_days"])
+                    r_dt = s_dt + timedelta(days=int(del_days) + rep_days)
+                    out["delivery_days_used"] = int(del_days)
+                    out["reporting_window_days_used"] = rep_days
+                    out["result_date"] = r_dt.isoformat()
+                    if args.get("result_deadline"):
+                        dl_dt = date.fromisoformat(str(args["result_deadline"]))
+                        out["result_deadline"] = dl_dt.isoformat()
+                        out["fits_deadline"] = r_dt <= dl_dt
+                        out["days_margin"] = (dl_dt - r_dt).days
+                except ValueError as exc:
+                    out["date_error"] = str(exc)
+
+            if args.get("block_price_usd") is not None and args.get("hist_spend_usd") and args.get("hist_outcomes") is not None:
+                bp = float(args["block_price_usd"])
+                hs = float(args["hist_spend_usd"])
+                ho = float(args["hist_outcomes"])
+                proj_out = math.floor(bp * ho / hs)
+                out["projected_whole_outcomes"] = proj_out
+                if args.get("unit_value_usd") is not None:
+                    uv = float(args["unit_value_usd"])
+                    inc = float(args.get("incentive_cost_usd") or 0.0)
+                    out["projected_net_value_usd"] = round(proj_out * (uv - inc) - bp, 2)
+
+            if args.get("cohort_numerator") is not None and args.get("cohort_denominator"):
+                num = float(args["cohort_numerator"]) + float(args.get("extra_events") or 0.0)
+                den = float(args["cohort_denominator"])
+                out["cohort_rate_pct"] = round(100.0 * num / den, 2)
+
+            return out
         return {"error": f"Unknown tool: {name}"}
 
     def plan_case(self, request_row: Dict[str, Any], trace_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -312,6 +405,19 @@ class CampaignPlannerAgent:
             raw_response_text = self.client.extract_text(resp)
             break
 
+        if not raw_response_text:
+            final_resp = self.client.generate_content(
+                model=self.model,
+                contents=contents,
+                system_instruction=PLANNER_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                temperature=0.1,
+                max_output_tokens=8192,
+                purpose="planner_finalize",
+                case_id=case_id,
+            )
+            raw_response_text = self.client.extract_text(final_resp)
+
         # Parse JSON (with structured fallback repair if needed)
         parse_error: Optional[str] = None
         plan: Optional[Dict[str, Any]] = None
@@ -325,7 +431,7 @@ class CampaignPlannerAgent:
         errors: List[str] = [parse_error] if parse_error else []
 
         if plan is not None:
-            is_valid, errors = verify_plan(plan, dossier)
+            is_valid, errors = verify_plan(plan, dossier, tool_calls=tool_call_log)
         verifier_history.append({"attempt": 0, "valid": is_valid, "errors": errors})
 
         # Repair loop if verifier detects invariant or schema errors
@@ -353,7 +459,7 @@ class CampaignPlannerAgent:
             raw_response_text = self.client.extract_text(rep_resp)
             try:
                 plan = _extract_json_object(raw_response_text)
-                is_valid, errors = verify_plan(plan, dossier)
+                is_valid, errors = verify_plan(plan, dossier, tool_calls=tool_call_log)
             except Exception as exc:
                 plan = None
                 is_valid = False
