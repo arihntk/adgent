@@ -40,11 +40,12 @@ class UsageTracker:
     def estimate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
         pricing = MODEL_PRICING_USD_PER_1M.get(model)
         if pricing is None:
-            # Fallback to prefix match or gemini-2.5-flash rate
             for k, v in MODEL_PRICING_USD_PER_1M.items():
                 if model.startswith(k):
                     pricing = v
                     break
+        if pricing is None and "flash-lite" in model:
+            pricing = MODEL_PRICING_USD_PER_1M["gemini-2.5-flash-lite"]
         if pricing is None:
             pricing = MODEL_PRICING_USD_PER_1M["gemini-2.5-flash"]
         return (input_tokens * pricing["input"] + output_tokens * pricing["output"]) / 1_000_000.0
