@@ -33,9 +33,13 @@ class DatasetRepository:
         "video_segment_metrics",
     )
 
-    def __init__(self, repo_root: Optional[Path] = None) -> None:
+    def __init__(self, repo_root: Optional[Path] = None, dataset_dir: Optional[Path] = None) -> None:
         self.repo_root = Path(repo_root) if repo_root else get_repo_root()
-        self.dataset_dir = self.repo_root / "dataset"
+        if dataset_dir is not None:
+            ds_path = Path(dataset_dir)
+            self.dataset_dir = ds_path if ds_path.is_absolute() else (self.repo_root / ds_path)
+        else:
+            self.dataset_dir = self.repo_root / "dataset"
         self._briefs_by_campaign: Optional[Dict[str, Dict[str, str]]] = None
 
     def _connect(self, db_name: str) -> sqlite3.Connection:
@@ -80,8 +84,20 @@ class DatasetRepository:
     def get_campaign_brief(self, campaign_id: str) -> Optional[Dict[str, str]]:
         return self.load_briefs().get(campaign_id)
 
-    def resolve_media_path(self, media_path: Optional[str]) -> Optional[Path]:
+    def resolve_media_paths(self, media_path: Optional[str]) -> List[Path]:
+        """Resolve one or more newline-separated media paths against dataset_dir."""
         if not media_path:
-            return None
-        p = self.dataset_dir / media_path
-        return p if p.exists() else None
+            return []
+        paths: List[Path] = []
+        for raw_line in str(media_path).splitlines():
+            rel = raw_line.strip()
+            if not rel:
+                continue
+            p = self.dataset_dir / rel
+            if p.is_file():
+                paths.append(p)
+        return paths
+
+    def resolve_media_path(self, media_path: Optional[str]) -> Optional[Path]:
+        paths = self.resolve_media_paths(media_path)
+        return paths[0] if paths else None
