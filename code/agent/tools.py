@@ -9,6 +9,107 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from .db import DatasetRepository
 
 
+_WORD_NUMS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+
+
+def _parse_int_token(tok: str) -> Optional[int]:
+    t = tok.strip().lower()
+    if t in _WORD_NUMS:
+        return _WORD_NUMS[t]
+    try:
+        return int(t)
+    except ValueError:
+        return None
+
+
+def parse_uncertainty_cohort(
+    question: str,
+    sec_op: str,
+    sec_limit: Optional[float],
+) -> Optional[Dict[str, Any]]:
+    """Parse worst-case / best-case cohort bounds when the request states unresolved items."""
+    q_low = question.lower()
+    if "worst-case" not in q_low or "unresolved" not in q_low:
+        return None
+    m_den = re.search(r"denominator\s+(?:stays|is|=)\s*(\d+)", q_low)
+    if not m_den:
+        m_den = re.search(r"fixed\s+(\d+)[-\s]\w+\s+cohort", q_low)
+    m_unres = re.search(r"\b(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:are\s+)?unresolved\b", q_low)
+    m_obs = re.search(
+        r"records?\s+(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)\s+\w*\s*(?:misroutes?|events?|failures?|cancellations?|returns?)\s+among",
+        q_low,
+    )
+    if not (m_den and m_unres and m_obs):
+        return None
+    den = int(m_den.group(1))
+    unres = _parse_int_token(m_unres.group(1))
+    obs = _parse_int_token(m_obs.group(1))
+    if den <= 0 or unres is None or obs is None:
+        return None
+    best_eval = evaluate_secondary_limit(obs, den, sec_op, sec_limit)
+    worst_eval = evaluate_secondary_limit(obs + unres, den, sec_op, sec_limit)
+    return {
+        "observed_events": obs,
+        "unresolved_items": unres,
+        "denominator": den,
+        "best_case_rate_pct": best_eval["value"],
+        "worst_case_rate_pct": worst_eval["value"],
+        "worst_case_meets_limit": worst_eval["meets_limit"],
+    }
+
+
+def _extract_per_ad_contributions(
+    question: str, visible_limits: List[Dict[str, Any]], as_of: str
+) -> Dict[str, float]:
+    """Extract per-ad signed contribution USD when omitted from CSV outcome_value_usd."""
+    contrib: Dict[str, float] = {}
+    for m in re.finditer(
+        r"\$(\d+(?:\.\d+)?)\s*(?:per\s+qualifying\s+(?:unit|order)\s*)?for\s+(ad_\d+)",
+        question,
+        flags=re.IGNORECASE,
+    ):
+        contrib[m.group(2)] = float(m.group(1))
+    for lim in visible_limits:
+        if (lim.get("effective_on") or "") > as_of:
+            continue
+        reason = lim.get("reason") or ""
+        m = re.search(
+            r"contribution\s+is\s+\$(\d+(?:\.\d+)?)\s+per\s+qualifying",
+            reason,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            contrib[lim["ad_id"]] = float(m.group(1))
+    return contrib
+
+
+def _is_full_block_limit(lim: Optional[Dict[str, Any]]) -> bool:
+    if not lim or lim.get("max_spend_usd") is None or float(lim["max_spend_usd"]) <= 0:
+        return False
+    r = (lim.get("reason") or "").lower()
+    return any(
+        tok in r
+        for tok in (
+            "indivisible booking",
+            "no partial placement",
+            "for this reservation only",
+            "full $",
+        )
+    )
+
+
 def _safe_float(val: Any) -> Optional[float]:
     if val is None:
         return None
@@ -21,7 +122,18 @@ def _safe_float(val: Any) -> Optional[float]:
 
 def _is_operational_snapshot(row: Dict[str, Any]) -> bool:
     desc = (row.get("measurement_definition") or "").lower()
-    return "operational dashboard" in desc or "operational export" in desc
+    if "signed" in desc and "operational" not in desc and "placeholder" not in desc:
+        return False
+    return any(
+        tok in desc
+        for tok in (
+            "operational dashboard",
+            "operational export",
+            "dashboard placeholder",
+            "unverified",
+            "provisional",
+        )
+    )
 
 
 def _is_pending_outcome(row: Dict[str, Any]) -> bool:
@@ -64,14 +176,19 @@ def select_active_secondary_snapshot(
 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Pick the active secondary report snapshot at as_of from rows filtered by reported_on <= as_of.
-    Prefer settled rows (numerator is not None); otherwise latest pending row.
+    The latest published snapshot by reported_on governs (even if a newer re-audit is pending).
+    If two snapshots share the same reported_on, prefer a settled row over pending.
     """
-    ordered = sorted(snapshots, key=lambda r: (r.get("reported_on") or "", r.get("report_id") or ""))
+    ordered = sorted(
+        snapshots,
+        key=lambda r: (
+            r.get("reported_on") or "",
+            0 if r.get("numerator") is None else 1,
+            r.get("report_id") or "",
+        ),
+    )
     if not ordered:
         return None, []
-    settled = [r for r in ordered if r.get("numerator") is not None]
-    if settled:
-        return settled[-1], ordered
     return ordered[-1], ordered
 
 
@@ -167,7 +284,7 @@ class EvidenceTools:
         )
 
     def lookup_delivery(self, delivery_id: str, as_of: Optional[str] = None) -> Dict[str, Any]:
-        """Fetch a specific delivery_id (e.g. peer benchmark delivery_XXXX) and its related reports."""
+        """Fetch a specific delivery_id (e.g. peer or historical delivery_XXXX) and its related reports."""
         rows = self.repo.query(
             "delivery_report",
             "SELECT * FROM delivery_report WHERE delivery_id = ?",
@@ -176,6 +293,12 @@ class EvidenceTools:
         if not rows:
             return {"found": False, "delivery_id": delivery_id}
         d = rows[0]
+        if as_of and (d.get("delivery_date") or "") > as_of:
+            return {
+                "found": False,
+                "delivery_id": delivery_id,
+                "reason": f"Delivery date {d.get('delivery_date')} is after cutoff as_of={as_of}.",
+            }
         scopes = self.repo.query(
             "case_scopes", "SELECT * FROM case_scopes WHERE scope_id = ?", (d["scope_id"],)
         )
@@ -183,11 +306,45 @@ class EvidenceTools:
         outcomes = self.get_outcome_reports([delivery_id], as_of) if as_of else self.get_outcome_reports([delivery_id], "9999-12-31")
         secondaries = self.get_secondary_reports([delivery_id], as_of) if as_of else self.get_secondary_reports([delivery_id], "9999-12-31")
         segments = self.get_video_segments([delivery_id], as_of)
+
+        out_stage = [r for r in outcomes["visible"] if r.get("stage") == "outcome"]
+        active_out, _ = select_active_outcome_snapshot(out_stage)
+        q_out = active_out["count"] if active_out else None
+        spend = float(d["spend_usd"])
+        cpo = round(spend / float(q_out), 2) if (q_out is not None and q_out > 0) else None
+
+        sec_by_m: Dict[str, List[Dict[str, Any]]] = {}
+        for sr in secondaries["visible"]:
+            sec_by_m.setdefault(sr["metric"], []).append(sr)
+        sec_summaries: Dict[str, Any] = {}
+        for m_name, snaps in sec_by_m.items():
+            active_sec, _ = select_active_secondary_snapshot(snaps)
+            ev = evaluate_secondary_limit(
+                active_sec.get("numerator") if active_sec else None,
+                active_sec.get("denominator") if active_sec else None,
+                None,
+                None,
+            )
+            sec_summaries[m_name] = {
+                "value": ev["value"],
+                "status": ev["status"],
+                "numerator": active_sec.get("numerator") if active_sec else None,
+                "denominator": active_sec.get("denominator") if active_sec else None,
+                "window_days": active_sec.get("window_days") if active_sec else None,
+                "reported_on": active_sec.get("reported_on") if active_sec else None,
+                "report_id": active_sec.get("report_id") if active_sec else None,
+            }
+
         return {
             "found": True,
             "delivery": d,
             "scope": scopes[0] if scopes else None,
             "ad": ads[0] if ads else None,
+            "spend_usd": spend,
+            "qualifying_outcomes": q_out,
+            "cost_per_outcome": cpo,
+            "active_outcome_report": active_out,
+            "secondary_summaries": sec_summaries,
             "outcome_reports": outcomes["visible"],
             "secondary_reports": secondaries["visible"],
             "video_segments": segments,
@@ -342,9 +499,9 @@ class EvidenceTools:
         all_ads = self.get_ads_by_ids(sorted(seen_ad_ids))
         ads_by_id = {a["ad_id"]: a for a in all_ads}
 
-        # Check explicit delivery_XXXX mentions in question + peer deliveries
+        # Check explicit delivery_XXXX / del_XXXX mentions in question + peer deliveries
         referenced_deliveries: List[Dict[str, Any]] = []
-        explicit_del_ids = sorted(set(re.findall(r"delivery_\d+", question)))
+        explicit_del_ids = sorted(set(re.findall(r"\b[a-zA-Z0-9_-]*del(?:ivery)?_\d+\b", question)))
         in_scope_del_set = set(delivery_ids)
         for did in explicit_del_ids:
             if did not in in_scope_del_set:
@@ -358,6 +515,8 @@ class EvidenceTools:
                 referenced_deliveries.append(p)
 
         # Compute structured per-delivery summaries
+        per_ad_contrib = _extract_per_ad_contributions(question, visible_limits, as_of)
+        uncertainty_bounds = parse_uncertainty_cohort(question, sec_op, sec_limit)
         delivery_summaries: List[Dict[str, Any]] = []
         for d in deliveries:
             did = d["delivery_id"]
@@ -376,6 +535,14 @@ class EvidenceTools:
             active_out, all_out_snaps = select_active_outcome_snapshot(out_snaps)
             q_outcomes = active_out["count"] if active_out else None
 
+            # Effective ad limits for (scope_id, ad_id): ONLY effective_on <= as_of
+            lims = limits_by_scope_ad.get((sid, aid), [])
+            effective_lims = [l for l in lims if (l.get("effective_on") or "") <= as_of]
+            future_eff_lims = [l for l in lims if (l.get("effective_on") or "") > as_of]
+            latest_lim = effective_lims[-1] if effective_lims else None
+
+            eff_unit_val = outcome_value_usd if outcome_value_usd is not None else per_ad_contrib.get(aid)
+
             # Primary metric calculation
             primary_val: Optional[float] = None
             primary_unit = "USD" if objective in ("cost_per_outcome", "net_value") else "count"
@@ -393,14 +560,29 @@ class EvidenceTools:
                 elif objective == "max_confirmed_outcomes":
                     primary_val = int(q_outcomes)
                 elif objective == "net_value":
-                    if outcome_value_usd is not None:
+                    if eff_unit_val is not None:
                         primary_val = round(
-                            float(q_outcomes) * (outcome_value_usd - incentive_cost_usd) - spend,
+                            float(q_outcomes) * (eff_unit_val - incentive_cost_usd) - spend,
                             2,
                         )
                     else:
-                        # Per-ad signed value may be specified in question or ad_limits; compute raw counts
                         primary_val = None
+
+            block_projection: Optional[Dict[str, Any]] = None
+            if _is_full_block_limit(latest_lim) and q_outcomes is not None and spend > 0:
+                bp = float(latest_lim["max_spend_usd"])  # type: ignore[index]
+                proj_out = math.floor(bp * float(q_outcomes) / spend)
+                proj_nv = (
+                    round(float(proj_out) * (eff_unit_val - incentive_cost_usd) - bp, 2)
+                    if (objective == "net_value" and eff_unit_val is not None)
+                    else None
+                )
+                block_projection = {
+                    "block_price_usd": bp,
+                    "projected_whole_outcomes": proj_out,
+                    "projected_net_value_usd": proj_nv,
+                    "status": "projected",
+                }
 
             # Secondary metrics (primary requested + any extra audited metrics on same delivery)
             del_sec_metrics: Dict[str, Any] = {}
@@ -420,6 +602,9 @@ class EvidenceTools:
                     "value": eval_res["value"],
                     "status": eval_res["status"],
                     "meets_limit": eval_res["meets_limit"],
+                    "numerator": active_sec.get("numerator") if active_sec else None,
+                    "denominator": active_sec.get("denominator") if active_sec else None,
+                    "window_days": active_sec.get("window_days") if active_sec else None,
                 }
 
             requested_sec = del_sec_metrics.get(sec_metric)
@@ -430,19 +615,49 @@ class EvidenceTools:
                     "value": None,
                     "status": "unavailable",
                     "meets_limit": None,
+                    "numerator": None,
+                    "denominator": None,
+                    "window_days": None,
                 }
 
-            # Effective ad limits for (scope_id, ad_id)
-            lims = limits_by_scope_ad.get((sid, aid), [])
-            effective_lims = [l for l in lims if (l.get("effective_on") or "") <= as_of]
-            latest_lim = effective_lims[-1] if effective_lims else (lims[-1] if lims else None)
+            enriched_segs: List[Dict[str, Any]] = []
+            for seg in segs_by_del.get(did, []):
+                s_ms = int(seg["segment_start_ms"])
+                e_ms = int(seg["segment_end_ms"])
+                starts = int(seg["playbacks_at_start"])
+                cta_clicks = seg.get("cta_clicks")
 
+                def _fmt_ms(ms: int) -> str:
+                    sec_total = ms / 1000.0
+                    mm = int(sec_total // 60)
+                    ss = sec_total - mm * 60
+                    if abs(ss - round(ss)) < 1e-6:
+                        return f"{mm:02d}:{int(round(ss)):02d}"
+                    return f"{mm:02d}:{ss:04.1f}"
+
+                enriched_segs.append(
+                    {
+                        **seg,
+                        "timestamp_range": f"{_fmt_ms(s_ms)}-{_fmt_ms(e_ms)}",
+                        "cta_clicks_per_100_starts": (
+                            round(100.0 * float(cta_clicks) / float(starts), 2)
+                            if (cta_clicks is not None and starts > 0)
+                            else None
+                        ),
+                    }
+                )
+
+            impr = int(d.get("impressions") or 0)
+            clicks = int(d.get("clicks") or 0)
             delivery_summaries.append(
                 {
                     "delivery": d,
                     "scope_eligible": bool(scope_info.get("eligible")),
                     "scope_region": scope_info.get("region"),
+                    "scope_audience": scope_info.get("audience"),
+                    "scope_language": scope_info.get("language"),
                     "scope_max_spend_usd": scope_info.get("max_spend_usd"),
+                    "ctr_pct": round(100.0 * clicks / impr, 2) if impr > 0 else None,
                     "spend_usd": spend,
                     "qualifying_outcomes": q_outcomes,
                     "active_outcome_report": active_out,
@@ -454,11 +669,224 @@ class EvidenceTools:
                         "unit": primary_unit,
                         "status": primary_status,
                     },
+                    "block_projection": block_projection,
                     "requested_secondary": requested_sec,
                     "all_secondary_metrics": del_sec_metrics,
                     "ad_limits_visible": lims,
                     "latest_effective_ad_limit": latest_lim,
-                    "video_segments": segs_by_del.get(did, []),
+                    "ad_limits_not_yet_effective": future_eff_lims,
+                    "video_segments": enriched_segs,
+                }
+            )
+
+        # Build pooled summaries for (ad_id, scope_id) pairs with >=2 deliveries
+        ds_by_del_id = {ds["delivery"]["delivery_id"]: ds for ds in delivery_summaries}
+        by_pair: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for ds in delivery_summaries:
+            by_pair.setdefault((ds["delivery"]["ad_id"], ds["delivery"]["scope_id"]), []).append(ds)
+
+        pair_summaries: List[Dict[str, Any]] = []
+        for (aid, sid), p_list in sorted(by_pair.items()):
+            if len(p_list) < 2:
+                continue
+            tot_spend = round(sum(x["spend_usd"] for x in p_list), 2)
+            all_confirmed_out = all(x["qualifying_outcomes"] is not None for x in p_list)
+            tot_out = sum(int(x["qualifying_outcomes"]) for x in p_list) if all_confirmed_out else None
+            pooled_cpo = round(tot_spend / float(tot_out), 2) if (tot_out is not None and tot_out > 0) else None
+            pooled_prim_status = (
+                "pending"
+                if any(x["primary"]["status"] == "pending" for x in p_list)
+                else ("unavailable" if not all_confirmed_out else "confirmed")
+            )
+            pooled_prim_val: Optional[float] = None
+            if all_confirmed_out and tot_out is not None:
+                if objective == "cost_per_outcome":
+                    if tot_out > 0:
+                        pooled_prim_val = pooled_cpo
+                    else:
+                        pooled_prim_status = "unavailable"
+                elif objective == "max_confirmed_outcomes":
+                    pooled_prim_val = int(tot_out)
+                elif objective == "net_value":
+                    uv = outcome_value_usd if outcome_value_usd is not None else per_ad_contrib.get(aid)
+                    if uv is not None:
+                        pooled_prim_val = round(float(tot_out) * (uv - incentive_cost_usd) - tot_spend, 2)
+            all_sec_ok = all(
+                x["requested_secondary"]["status"] == "confirmed"
+                and x["requested_secondary"]["numerator"] is not None
+                and x["requested_secondary"]["denominator"] is not None
+                for x in p_list
+            )
+            if all_sec_ok:
+                tot_num = sum(int(x["requested_secondary"]["numerator"]) for x in p_list)
+                tot_den = sum(int(x["requested_secondary"]["denominator"]) for x in p_list)
+                pooled_sec = {
+                    **evaluate_secondary_limit(tot_num, tot_den, sec_op, sec_limit),
+                    "numerator": tot_num,
+                    "denominator": tot_den,
+                }
+            else:
+                st = (
+                    "unavailable"
+                    if any(x["requested_secondary"]["status"] == "unavailable" for x in p_list)
+                    else "pending"
+                )
+                pooled_sec = {"value": None, "status": st, "meets_limit": None}
+            pair_summaries.append(
+                {
+                    "ad_id": aid,
+                    "scope_id": sid,
+                    "delivery_ids": [x["delivery"]["delivery_id"] for x in p_list],
+                    "total_spend_usd": tot_spend,
+                    "total_qualifying_outcomes": tot_out,
+                    "pooled_cost_per_outcome": pooled_cpo,
+                    "pooled_primary": {
+                        "name": objective,
+                        "value": pooled_prim_val,
+                        "unit": "USD" if objective in ("cost_per_outcome", "net_value") else "count",
+                        "status": pooled_prim_status,
+                    },
+                    "pooled_secondary": pooled_sec,
+                }
+            )
+
+        # Enrich ab_tests with per-arm delivery summaries & pooled arm summaries
+        enriched_ab_tests: List[Dict[str, Any]] = []
+        for ab in ab_tests:
+            arm_groups: Dict[str, List[Dict[str, Any]]] = {}
+            enriched_arms: List[Dict[str, Any]] = []
+            for arm in ab["arms"]:
+                did = arm["delivery_id"]
+                ds = ds_by_del_id.get(did)
+                if ds is not None:
+                    d_info = {
+                        "ad_id": ds["delivery"]["ad_id"],
+                        "scope_id": ds["delivery"]["scope_id"],
+                        "scope_eligible": ds["scope_eligible"],
+                        "scope_region": ds["scope_region"],
+                        "scope_audience": ds["scope_audience"],
+                        "scope_language": ds["scope_language"],
+                        "spend_usd": ds["spend_usd"],
+                        "qualifying_outcomes": ds["qualifying_outcomes"],
+                        "primary": ds["primary"],
+                        "requested_secondary": {
+                            "value": ds["requested_secondary"]["value"],
+                            "status": ds["requested_secondary"]["status"],
+                            "meets_limit": ds["requested_secondary"]["meets_limit"],
+                            "numerator": ds["requested_secondary"]["numerator"],
+                            "denominator": ds["requested_secondary"]["denominator"],
+                        },
+                    }
+                else:
+                    ref = self.lookup_delivery(did, as_of=as_of)
+                    sc = ref.get("scope") or {}
+                    ref_ad_id = (ref.get("delivery") or {}).get("ad_id")
+                    ref_spend = ref.get("spend_usd")
+                    ref_out = ref.get("qualifying_outcomes")
+                    ref_active_out = ref.get("active_outcome_report")
+                    ref_prim_status = "unavailable"
+                    ref_prim_val: Optional[float] = None
+                    if ref_active_out is not None and ref_out is None:
+                        ref_prim_status = "pending"
+                    elif ref_out is not None:
+                        ref_prim_status = "confirmed"
+                        if objective == "cost_per_outcome":
+                            if ref_out > 0:
+                                ref_prim_val = ref.get("cost_per_outcome")
+                            else:
+                                ref_prim_status = "unavailable"
+                        elif objective == "max_confirmed_outcomes":
+                            ref_prim_val = int(ref_out)
+                        elif objective == "net_value" and ref_spend is not None:
+                            eff_uv = outcome_value_usd if outcome_value_usd is not None else per_ad_contrib.get(ref_ad_id or "")
+                            if eff_uv is not None:
+                                ref_prim_val = round(
+                                    float(ref_out) * (eff_uv - incentive_cost_usd) - float(ref_spend),
+                                    2,
+                                )
+                    sec_sum = (ref.get("secondary_summaries") or {}).get(sec_metric, {})
+                    sec_eval = evaluate_secondary_limit(
+                        sec_sum.get("numerator"), sec_sum.get("denominator"), sec_op, sec_limit
+                    )
+                    d_info = {
+                        "ad_id": ref_ad_id,
+                        "scope_id": sc.get("scope_id"),
+                        "scope_eligible": bool(sc.get("eligible")),
+                        "scope_region": sc.get("region"),
+                        "scope_audience": sc.get("audience"),
+                        "scope_language": sc.get("language"),
+                        "spend_usd": ref_spend,
+                        "qualifying_outcomes": ref_out,
+                        "primary": {
+                            "name": objective,
+                            "value": ref_prim_val,
+                            "unit": "USD" if objective in ("cost_per_outcome", "net_value") else "count",
+                            "status": ref_prim_status,
+                        },
+                        "requested_secondary": {
+                            "value": sec_eval["value"],
+                            "status": sec_eval["status"],
+                            "meets_limit": sec_eval["meets_limit"],
+                            "numerator": sec_sum.get("numerator"),
+                            "denominator": sec_sum.get("denominator"),
+                        },
+                    }
+                enriched_row = {**arm, "delivery_metrics": d_info}
+                enriched_arms.append(enriched_row)
+                arm_groups.setdefault(arm["arm_id"], []).append(enriched_row)
+
+            arm_summaries: Dict[str, Any] = {}
+            for arm_id, rows_in_arm in sorted(arm_groups.items()):
+                d_metrics = [r["delivery_metrics"] for r in rows_in_arm]
+                sids = {m["scope_id"] for m in d_metrics}
+                all_elig = all(m["scope_eligible"] for m in d_metrics)
+                spends = [float(m["spend_usd"]) for m in d_metrics if m["spend_usd"] is not None]
+                outs = [m["qualifying_outcomes"] for m in d_metrics]
+                tot_sp = round(sum(spends), 2) if len(spends) == len(d_metrics) else None
+                tot_out = sum(int(o) for o in outs) if all(o is not None for o in outs) else None
+                pooled_cpo = (
+                    round(tot_sp / float(tot_out), 2)
+                    if (tot_sp is not None and tot_out is not None and tot_out > 0)
+                    else None
+                )
+                sec_ok = all(
+                    m["requested_secondary"]["status"] == "confirmed"
+                    and m["requested_secondary"]["numerator"] is not None
+                    and m["requested_secondary"]["denominator"] is not None
+                    for m in d_metrics
+                )
+                if sec_ok:
+                    t_num = sum(int(m["requested_secondary"]["numerator"]) for m in d_metrics)
+                    t_den = sum(int(m["requested_secondary"]["denominator"]) for m in d_metrics)
+                    p_sec = {
+                        **evaluate_secondary_limit(t_num, t_den, sec_op, sec_limit),
+                        "numerator": t_num,
+                        "denominator": t_den,
+                    }
+                else:
+                    st = (
+                        "unavailable"
+                        if any(m["requested_secondary"]["status"] == "unavailable" for m in d_metrics)
+                        else "pending"
+                    )
+                    p_sec = {"value": None, "status": st, "meets_limit": None}
+                arm_summaries[arm_id] = {
+                    "delivery_ids": [r["delivery_id"] for r in rows_in_arm],
+                    "ad_ids": sorted({m["ad_id"] for m in d_metrics if m["ad_id"]}),
+                    "scope_ids": sorted(sids),
+                    "same_scope": len(sids) == 1,
+                    "all_deliveries_eligible": all_elig,
+                    "total_spend_usd": tot_sp,
+                    "total_qualifying_outcomes": tot_out,
+                    "pooled_cost_per_outcome": pooled_cpo,
+                    "pooled_secondary": p_sec,
+                }
+
+            enriched_ab_tests.append(
+                {
+                    "comparison_id": ab["comparison_id"],
+                    "arms": enriched_arms,
+                    "arm_summaries": arm_summaries,
                 }
             )
 
@@ -497,6 +925,11 @@ class EvidenceTools:
             for seg in ref.get("video_segments", []):
                 valid_source_ids.add(seg["segment_report_id"])
 
+        annotated_limits = [
+            {**lim, "is_effective_at_as_of": (lim.get("effective_on") or "") <= as_of}
+            for lim in visible_limits
+        ]
+
         return {
             "request": {
                 "case_id": case_id,
@@ -516,10 +949,12 @@ class EvidenceTools:
             "campaign_brief": brief,
             "scopes": scopes,
             "ads": ads_by_id,
-            "ad_limits_visible": visible_limits,
+            "ad_limits_visible": annotated_limits,
             "ad_limits_post_cutoff_count": len(future_limits),
             "delivery_summaries": delivery_summaries,
-            "ab_tests": ab_tests,
+            "pair_summaries": pair_summaries,
+            "uncertainty_cohort_bounds": uncertainty_bounds,
+            "ab_tests": enriched_ab_tests,
             "referenced_and_peer_deliveries": referenced_deliveries,
             "post_cutoff_counts": {
                 "outcome_reports": len(outcomes_bundle["post_cutoff"]),
